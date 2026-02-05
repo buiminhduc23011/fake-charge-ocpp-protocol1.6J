@@ -6,12 +6,15 @@ from datetime import datetime
 import websockets
 from ocpp.v16 import ChargePoint as cp
 from ocpp.v16 import call
+from ocpp.v16 import call_result
+from ocpp.routing import on
 from ocpp.v16.enums import (
     Action, 
     RegistrationStatus, 
     AuthorizationStatus,
     ChargePointStatus,
-    ChargePointErrorCode
+    ChargePointErrorCode,
+    TriggerMessageStatus
 )
 
 # Configure logging
@@ -19,6 +22,75 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger('FakeChargePoint')
 
 class FakeChargePoint(cp):
+    
+    # ============ HANDLERS FOR INCOMING MESSAGES FROM CENTRAL SYSTEM ============
+    
+    @on('TriggerMessage')
+    async def on_trigger_message(self, requested_message, connector_id=None):
+        """
+        Handle TriggerMessage from Central System
+        Central System requests specific message to be sent
+        """
+        logger.info(f"TriggerMessage received: {requested_message}, connector_id: {connector_id}")
+        
+        # Respond that we accept the trigger
+        # Then send the requested message
+        if requested_message == "BootNotification":
+            asyncio.create_task(self.send_boot_notification())
+            return call_result.TriggerMessage(status=TriggerMessageStatus.accepted)
+        elif requested_message == "Heartbeat":
+            asyncio.create_task(self.send_heartbeat())
+            return call_result.TriggerMessage(status=TriggerMessageStatus.accepted)
+        elif requested_message == "StatusNotification":
+            asyncio.create_task(self.send_status_notification(
+                connector_id=connector_id or 1,
+                status=ChargePointStatus.available
+            ))
+            return call_result.TriggerMessage(status=TriggerMessageStatus.accepted)
+        elif requested_message == "MeterValues":
+            return call_result.TriggerMessage(status=TriggerMessageStatus.accepted)
+        else:
+            logger.warning(f"TriggerMessage not implemented: {requested_message}")
+            return call_result.TriggerMessage(status=TriggerMessageStatus.not_implemented)
+
+    @on('GetConfiguration')
+    async def on_get_configuration(self, key=None):
+        """Handle GetConfiguration from Central System"""
+        logger.info(f"GetConfiguration received, keys: {key}")
+        # Return some basic configuration
+        config_values = [
+            {"key": "HeartbeatInterval", "readonly": False, "value": "60"},
+            {"key": "ConnectionTimeOut", "readonly": False, "value": "30"},
+            {"key": "MeterValueSampleInterval", "readonly": False, "value": "60"},
+        ]
+        return call_result.GetConfiguration(configuration_key=config_values, unknown_key=[])
+
+    @on('ChangeConfiguration')
+    async def on_change_configuration(self, key, value):
+        """Handle ChangeConfiguration from Central System"""
+        logger.info(f"ChangeConfiguration: {key} = {value}")
+        return call_result.ChangeConfiguration(status="Accepted")
+
+    @on('RemoteStartTransaction')
+    async def on_remote_start_transaction(self, id_tag, connector_id=None, charging_profile=None):
+        """Handle RemoteStartTransaction from Central System"""
+        logger.info(f"RemoteStartTransaction: tag={id_tag}, connector={connector_id}")
+        return call_result.RemoteStartTransaction(status="Accepted")
+
+    @on('RemoteStopTransaction')
+    async def on_remote_stop_transaction(self, transaction_id):
+        """Handle RemoteStopTransaction from Central System"""
+        logger.info(f"RemoteStopTransaction: transaction_id={transaction_id}")
+        return call_result.RemoteStopTransaction(status="Accepted")
+
+    @on('Reset')
+    async def on_reset(self, type):
+        """Handle Reset from Central System"""
+        logger.info(f"Reset requested: {type}")
+        return call_result.Reset(status="Accepted")
+
+    # ============ OUTGOING MESSAGES TO CENTRAL SYSTEM ============
+
     async def send_boot_notification(self):
         """
         BootNotification - Gửi khi trạm sạc khởi động hoặc kết nối lại
@@ -60,9 +132,9 @@ class FakeChargePoint(cp):
             logger.warning(f"Authorize FAILED: {response.id_tag_info['status']}")
             return False
 
-    async def send_start_transaction(self, id_tag, meter_start):
+    async def send_start_transaction(self, id_tag, meter_start, connector_id=0):
         request = call.StartTransaction(
-            connector_id=1,
+            connector_id=connector_id,
             id_tag=id_tag,
             meter_start=meter_start,
             timestamp=datetime.utcnow().isoformat()
@@ -141,12 +213,17 @@ class FakeChargePoint(cp):
         }
         
         request = call.MeterValues(
-            connector_id=1,
+            connector_id=0,
             transaction_id=transaction_id,
             meter_value=[meter_value]
         )
-        await self.call(request)
-        logger.info(f"MeterValues: {current_energy_wh}Wh | {power_w}W | {voltage}V | {current_a}A")
+        try:
+            await asyncio.wait_for(self.call(request), timeout=5.0)
+            logger.info(f"MeterValues: {current_energy_wh}Wh | {power_w}W | {voltage}V | {current_a}A")
+        except asyncio.TimeoutError:
+            logger.warning(f"MeterValues sent (no response): {current_energy_wh}Wh")
+        except Exception as e:
+            logger.warning(f"MeterValues error: {e}")
 
     async def send_stop_transaction(self, transaction_id, meter_stop, id_tag):
         request = call.StopTransaction(
@@ -156,8 +233,13 @@ class FakeChargePoint(cp):
             id_tag=id_tag,
             reason="Local"
         )
-        await self.call(request)
-        logger.info(f"StopTransaction sent. Final Meter: {meter_stop} Wh")
+        try:
+            await asyncio.wait_for(self.call(request), timeout=5.0)
+            logger.info(f"StopTransaction sent. Final Meter: {meter_stop} Wh")
+        except asyncio.TimeoutError:
+            logger.warning(f"StopTransaction sent (no response). Final Meter: {meter_stop} Wh")
+        except Exception as e:
+            logger.warning(f"StopTransaction error: {e}")
 
     async def send_status_notification(self, connector_id, status, error_code=ChargePointErrorCode.no_error, info=None, vendor_id=None, vendor_error_code=None):
         """
@@ -173,8 +255,13 @@ class FakeChargePoint(cp):
             vendor_id=vendor_id,  # Vendor ID nếu có lỗi vendor-specific
             vendor_error_code=vendor_error_code  # Mã lỗi vendor
         )
-        await self.call(request)
-        logger.info(f"StatusNotification: Connector {connector_id} -> {status}")
+        try:
+            await asyncio.wait_for(self.call(request), timeout=5.0)
+            logger.info(f"StatusNotification: Connector {connector_id} -> {status}")
+        except asyncio.TimeoutError:
+            logger.warning(f"StatusNotification: Connector {connector_id} -> {status} (no response)")
+        except Exception as e:
+            logger.warning(f"StatusNotification error: {e}")
 
     async def send_data_transfer(self, vendor_id, message_id=None, data=None):
         """
@@ -193,8 +280,8 @@ class FakeChargePoint(cp):
 
 async def main():
     # Configuration
-    CMS_URL = "ws://localhost:9002/CP_1"  # Change this to your Central System URL
-    CHARGE_POINT_ID = "CP_1"  # Charge Point Identifier
+    CMS_URL = "ws://192.168.100.246:9000"  # Change this to your Central System URL
+    CHARGE_POINT_ID = "charger2AE0007A1GP5C00151F"  # Charge Point Identifier
     ID_TAG = "DEADBEEF"  # RFID Tag to simulate
     HEARTBEAT_INTERVAL = 10  # Seconds
     METER_INTERVAL = 2  # Seconds between meter value updates
@@ -223,7 +310,7 @@ async def main():
                 
                 # 2. Initial Status - Connector Available
                 await cp_sim.send_status_notification(
-                    connector_id=1, 
+                    connector_id=0, 
                     status=ChargePointStatus.available,
                     info="Connector ready"
                 )
@@ -236,7 +323,7 @@ async def main():
                     
                     # Status: Preparing
                     await cp_sim.send_status_notification(
-                        connector_id=1,
+                        connector_id=0,
                         status=ChargePointStatus.preparing
                     )
                     await asyncio.sleep(1)
@@ -252,7 +339,7 @@ async def main():
                         
                         # Status: Charging
                         await cp_sim.send_status_notification(
-                            connector_id=1,
+                            connector_id=0,
                             status=ChargePointStatus.charging
                         )
                         
@@ -274,7 +361,7 @@ async def main():
 
                         # Status: Finishing
                         await cp_sim.send_status_notification(
-                            connector_id=1,
+                            connector_id=0,
                             status=ChargePointStatus.finishing
                         )
                         await asyncio.sleep(1)
@@ -285,7 +372,7 @@ async def main():
                         
                         # Status: Available again
                         await cp_sim.send_status_notification(
-                            connector_id=1,
+                            connector_id=0,
                             status=ChargePointStatus.available
                         )
                         
@@ -294,7 +381,7 @@ async def main():
                     else:
                         logger.error("Authorization failed, skipping session")
                         await cp_sim.send_status_notification(
-                            connector_id=1,
+                            connector_id=0,
                             status=ChargePointStatus.available
                         )
                     
