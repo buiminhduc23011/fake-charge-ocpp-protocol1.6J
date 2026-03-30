@@ -278,6 +278,116 @@ class FakeChargePoint(cp):
         return response
 
 
+async def run_charge_point_session(cms_url, charge_point_id, id_tag, heartbeat_interval, meter_interval, charging_power_wh, num_charging_updates):
+    """
+    Thực hiện kết nối đến Central System.
+    Raise exception nếu mất kết nối để retry.
+    """
+    logger.info(f"Connecting to Central System: {cms_url}")
+    
+    async with websockets.connect(cms_url, subprotocols=['ocpp1.6']) as ws:
+        cp_sim = FakeChargePoint(charge_point_id, ws)
+        
+        # Start listening for messages in the background
+        listen_task = asyncio.create_task(cp_sim.start())
+
+        # 1. Boot Notification
+        logger.info("Sending BootNotification...")
+        boot_accepted, server_heartbeat_interval = await cp_sim.send_boot_notification()
+        
+        if not boot_accepted:
+            logger.warning("BootNotification rejected, will retry connection...")
+            raise ConnectionError("BootNotification rejected")
+        
+        # Sử dụng interval từ server nếu có
+        if server_heartbeat_interval > 0:
+            heartbeat_interval = server_heartbeat_interval
+            logger.info(f"Using server heartbeat interval: {heartbeat_interval}s")
+        
+        # 2. Initial Status - Connector Available
+        await cp_sim.send_status_notification(
+            connector_id=0, 
+            status=ChargePointStatus.available,
+            info="Connector ready"
+        )
+        
+        # 3. Start a charging session loop
+        while True:
+            logger.info("\n" + "="*50)
+            logger.info("STARTING NEW CHARGING SESSION")
+            logger.info("="*50)
+            
+            # Status: Preparing
+            await cp_sim.send_status_notification(
+                connector_id=0,
+                status=ChargePointStatus.preparing
+            )
+            await asyncio.sleep(1)
+            
+            # Authorize
+            logger.info(f"Authorizing RFID tag: {id_tag}")
+            if await cp_sim.send_authorize(id_tag):
+                
+                # Start Transaction
+                meter_current = 1000  # Starting at 1000 Wh
+                logger.info(f"Starting transaction at {meter_current} Wh")
+                transaction_id = await cp_sim.send_start_transaction(id_tag, meter_current)
+                
+                # Status: Charging
+                await cp_sim.send_status_notification(
+                    connector_id=0,
+                    status=ChargePointStatus.charging
+                )
+                
+                # Simulate Charging (Send MeterValues loop)
+                logger.info(f"Simulating charging ({num_charging_updates} updates)...")
+                for i in range(num_charging_updates):
+                    await asyncio.sleep(meter_interval)
+                    meter_current += charging_power_wh
+                    # Simulate với các giá trị thực tế
+                    soc = 20 + (i + 1) * 10  # SoC tăng dần từ 20%
+                    await cp_sim.send_meter_values(
+                        transaction_id=transaction_id,
+                        current_energy_wh=meter_current,
+                        voltage=230,
+                        current_a=16,
+                        power_w=3680,
+                        soc=min(soc, 100)  # Max 100%
+                    )
+
+                # Status: Finishing
+                await cp_sim.send_status_notification(
+                    connector_id=0,
+                    status=ChargePointStatus.finishing
+                )
+                await asyncio.sleep(1)
+                
+                # Stop Transaction
+                logger.info(f"Stopping transaction at {meter_current} Wh")
+                await cp_sim.send_stop_transaction(transaction_id, meter_current, id_tag)
+                
+                # Status: Available again
+                await cp_sim.send_status_notification(
+                    connector_id=0,
+                    status=ChargePointStatus.available
+                )
+                
+                logger.info("SESSION COMPLETE")
+                logger.info(f"Total Energy Delivered: {meter_current - 1000} Wh")
+            else:
+                logger.error("Authorization failed, skipping session")
+                await cp_sim.send_status_notification(
+                    connector_id=0,
+                    status=ChargePointStatus.available
+                )
+            
+            # Send some Heartbeats while idle
+            logger.info(f"\nIdle mode - Sending heartbeats...")
+            for i in range(3):
+                await asyncio.sleep(heartbeat_interval)
+                await cp_sim.send_heartbeat()
+
+
 async def main():
     # Configuration
     CMS_URL = "ws://192.168.100.246:9000"  # Change this to your Central System URL
@@ -288,117 +398,64 @@ async def main():
     CHARGING_POWER_WH = 100  # Wh added per update (simulate charging speed)
     NUM_CHARGING_UPDATES = 5  # Number of meter value updates per session
     
-    logger.info(f"Starting Fake Charge Point: {CHARGE_POINT_ID}")
-    logger.info(f"Connecting to Central System: {CMS_URL}")
+    # Retry configuration
+    INITIAL_RETRY_DELAY = 1  # Seconds
+    MAX_RETRY_DELAY = 60  # Seconds (cap the exponential backoff)
     
-    try:
-        async with websockets.connect(CMS_URL, subprotocols=['ocpp1.6']) as ws:
-            cp_sim = FakeChargePoint(CHARGE_POINT_ID, ws)
+    logger.info(f"Starting Fake Charge Point: {CHARGE_POINT_ID}")
+    logger.info("Retry mode: INFINITE (will never stop)")
+    
+    retry_delay = INITIAL_RETRY_DELAY
+    retry_count = 0
+    
+    # Vòng lặp retry vô hạn
+    while True:
+        try:
+            # Reset retry delay khi kết nối thành công
+            retry_delay = INITIAL_RETRY_DELAY
+            retry_count = 0
             
-            # Start listening for messages in the background
-            listen_task = asyncio.create_task(cp_sim.start())
-
-            # 1. Boot Notification
-            logger.info("Sending BootNotification...")
-            boot_accepted, heartbeat_interval = await cp_sim.send_boot_notification()
+            await run_charge_point_session(
+                cms_url=CMS_URL,
+                charge_point_id=CHARGE_POINT_ID,
+                id_tag=ID_TAG,
+                heartbeat_interval=HEARTBEAT_INTERVAL,
+                meter_interval=METER_INTERVAL,
+                charging_power_wh=CHARGING_POWER_WH,
+                num_charging_updates=NUM_CHARGING_UPDATES
+            )
             
-            if boot_accepted:
-                # Sử dụng interval từ server nếu có
-                if heartbeat_interval > 0:
-                    HEARTBEAT_INTERVAL = heartbeat_interval
-                    logger.info(f"Using server heartbeat interval: {HEARTBEAT_INTERVAL}s")
-                
-                # 2. Initial Status - Connector Available
-                await cp_sim.send_status_notification(
-                    connector_id=0, 
-                    status=ChargePointStatus.available,
-                    info="Connector ready"
-                )
-                
-                # 3. Start a charging session loop
-                while True:
-                    logger.info("\n" + "="*50)
-                    logger.info("STARTING NEW CHARGING SESSION")
-                    logger.info("="*50)
-                    
-                    # Status: Preparing
-                    await cp_sim.send_status_notification(
-                        connector_id=0,
-                        status=ChargePointStatus.preparing
-                    )
-                    await asyncio.sleep(1)
-                    
-                    # Authorize
-                    logger.info(f"Authorizing RFID tag: {ID_TAG}")
-                    if await cp_sim.send_authorize(ID_TAG):
-                        
-                        # Start Transaction
-                        meter_current = 1000  # Starting at 1000 Wh
-                        logger.info(f"Starting transaction at {meter_current} Wh")
-                        transaction_id = await cp_sim.send_start_transaction(ID_TAG, meter_current)
-                        
-                        # Status: Charging
-                        await cp_sim.send_status_notification(
-                            connector_id=0,
-                            status=ChargePointStatus.charging
-                        )
-                        
-                        # Simulate Charging (Send MeterValues loop)
-                        logger.info(f"Simulating charging ({NUM_CHARGING_UPDATES} updates)...")
-                        for i in range(NUM_CHARGING_UPDATES):
-                            await asyncio.sleep(METER_INTERVAL)
-                            meter_current += CHARGING_POWER_WH
-                            # Simulate với các giá trị thực tế
-                            soc = 20 + (i + 1) * 10  # SoC tăng dần từ 20%
-                            await cp_sim.send_meter_values(
-                                transaction_id=transaction_id,
-                                current_energy_wh=meter_current,
-                                voltage=230,
-                                current_a=16,
-                                power_w=3680,
-                                soc=min(soc, 100)  # Max 100%
-                            )
-
-                        # Status: Finishing
-                        await cp_sim.send_status_notification(
-                            connector_id=0,
-                            status=ChargePointStatus.finishing
-                        )
-                        await asyncio.sleep(1)
-                        
-                        # Stop Transaction
-                        logger.info(f"Stopping transaction at {meter_current} Wh")
-                        await cp_sim.send_stop_transaction(transaction_id, meter_current, ID_TAG)
-                        
-                        # Status: Available again
-                        await cp_sim.send_status_notification(
-                            connector_id=0,
-                            status=ChargePointStatus.available
-                        )
-                        
-                        logger.info("SESSION COMPLETE")
-                        logger.info(f"Total Energy Delivered: {meter_current - 1000} Wh")
-                    else:
-                        logger.error("Authorization failed, skipping session")
-                        await cp_sim.send_status_notification(
-                            connector_id=0,
-                            status=ChargePointStatus.available
-                        )
-                    
-                    # Send some Heartbeats while idle
-                    logger.info(f"\nIdle mode - Sending heartbeats...")
-                    for i in range(3):
-                        await asyncio.sleep(HEARTBEAT_INTERVAL)
-                        await cp_sim.send_heartbeat()
-
-            else:
-                logger.error("BootNotification failed, exiting...")
-                await listen_task
-
-    except websockets.exceptions.WebSocketException as e:
-        logger.error(f"WebSocket error: {e}")
-    except Exception as e:
-        logger.error(f"Unexpected error: {e}", exc_info=True)
+        except websockets.exceptions.ConnectionClosedError as e:
+            retry_count += 1
+            logger.warning(f"Connection closed: {e}. Retry #{retry_count} in {retry_delay}s...")
+            
+        except websockets.exceptions.WebSocketException as e:
+            retry_count += 1
+            logger.warning(f"WebSocket error: {e}. Retry #{retry_count} in {retry_delay}s...")
+            
+        except ConnectionRefusedError as e:
+            retry_count += 1
+            logger.warning(f"Connection refused (server down?). Retry #{retry_count} in {retry_delay}s...")
+            
+        except ConnectionError as e:
+            retry_count += 1
+            logger.warning(f"Connection error: {e}. Retry #{retry_count} in {retry_delay}s...")
+            
+        except OSError as e:
+            retry_count += 1
+            logger.warning(f"Network error: {e}. Retry #{retry_count} in {retry_delay}s...")
+            
+        except Exception as e:
+            retry_count += 1
+            logger.error(f"Unexpected error: {e}. Retry #{retry_count} in {retry_delay}s...", exc_info=True)
+        
+        # Đợi trước khi retry
+        await asyncio.sleep(retry_delay)
+        
+        # Exponential backoff với cap tối đa
+        retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
+        
+        logger.info(f"Attempting to reconnect... (next delay: {retry_delay}s if failed)")
 
 if __name__ == '__main__':
     asyncio.run(main())
